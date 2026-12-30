@@ -1,0 +1,64 @@
+name: proof
+on:
+  workflow_dispatch:
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: gt
+            slices: "C04:572-572"
+          - job: sample
+            slices: "C07:1087-1087"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: System libs for Blender
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1 libegl1 libxkbcommon0 libsm6 libxext6 libxrender1 libxi6 libxfixes3 ffmpeg > /dev/null
+      - name: Cache Blender 5.0.1
+        id: blender-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/blender-5.0.1-linux-x64
+          key: blender-5.0.1-linux-x64
+      - name: Download Blender 5.0.1
+        if: steps.blender-cache.outputs.cache-hit != 'true'
+        run: |
+          cd ~
+          curl -fL --retry 3 -o blender.tar.xz https://ftp.blender.org/release/Blender5.0/blender-5.0.1-linux-x64.tar.xz \
+            || curl -fL --retry 3 -o blender.tar.xz https://download.blender.org/release/Blender5.0/blender-5.0.1-linux-x64.tar.xz
+          tar -xJf blender.tar.xz
+      - name: Decrypt payload + engine
+        env:
+          SHORTS_HOME: ${{ runner.temp }}/2-5d-skill
+          PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -in payload.enc -out payload.tar.gz -pass env:PAYLOAD_KEY
+          mkdir -p proj && tar -xzf payload.tar.gz -C proj
+          cd proj && python tools/short.py setup && pip install -q -r requirements.txt
+          ~/blender-5.0.1-linux-x64/blender --version | head -1
+      - name: Render slices (Blender Cycles CPU kit asli + compose 2D)
+        env:
+          SHORTS_HOME: ${{ runner.temp }}/2-5d-skill
+          BLENDER: /home/runner/blender-5.0.1-linux-x64/blender
+        run: |
+          cd proj
+          IFS=',' read -ra PARTS <<< "${{ matrix.slices }}"
+          for p in "${PARTS[@]}"; do
+            scene="${p%%:*}"; range="${p##*:}"; a="${range%%-*}"; b="${range##*-}"
+            echo "=== $scene $a-$b"
+            python render_slice.py "$scene" "$a" "$b"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comp-${{ matrix.job }}
+          path: proj/_final/comp
+          retention-days: 7

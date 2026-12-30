@@ -1,0 +1,140 @@
+name: render
+on:
+  workflow_dispatch:
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: 0
+            slices: "C01:0-65,C11:1533-1598"
+          - job: 1
+            slices: "C01:66-131,C11:1599-1664"
+          - job: 2
+            slices: "C01:132-197,C11:1665-1730"
+          - job: 3
+            slices: "C02:190-255,C11:1731-1796"
+          - job: 4
+            slices: "C02:256-321,C09:1340-1404"
+          - job: 5
+            slices: "C03:349-414,C06:939-996"
+          - job: 6
+            slices: "C03:415-480,C05:768-822"
+          - job: 7
+            slices: "C04:494-559,C08:1244-1289"
+          - job: 8
+            slices: "C02:322-364,C04:560-625"
+          - job: 9
+            slices: "C03:481-509,C05:636-701"
+          - job: 10
+            slices: "C05:702-767,C10:1521-1548"
+          - job: 11
+            slices: "C04:626-651,C06:807-872"
+          - job: 12
+            slices: "C06:873-938,C07:1179-1193"
+          - job: 13
+            slices: "C07:981-1046,C11:1797-1811"
+          - job: 14
+            slices: "C01:198-205,C07:1047-1112"
+          - job: 15
+            slices: "C07:1113-1178"
+          - job: 16
+            slices: "C08:1178-1243"
+          - job: 17
+            slices: "C09:1274-1339"
+          - job: 18
+            slices: "C10:1389-1454"
+          - job: 19
+            slices: "C10:1455-1520"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: System libs for Blender
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1 libegl1 libxkbcommon0 libsm6 libxext6 libxrender1 libxi6 libxfixes3 ffmpeg > /dev/null
+      - name: Cache Blender 5.0.1
+        id: blender-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/blender-5.0.1-linux-x64
+          key: blender-5.0.1-linux-x64
+      - name: Download Blender 5.0.1
+        if: steps.blender-cache.outputs.cache-hit != 'true'
+        run: |
+          cd ~
+          curl -fL --retry 3 -o blender.tar.xz https://ftp.blender.org/release/Blender5.0/blender-5.0.1-linux-x64.tar.xz \
+            || curl -fL --retry 3 -o blender.tar.xz https://download.blender.org/release/Blender5.0/blender-5.0.1-linux-x64.tar.xz
+          tar -xJf blender.tar.xz
+      - name: Decrypt payload + engine
+        env:
+          SHORTS_HOME: ${{ runner.temp }}/2-5d-skill
+          PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -in payload.enc -out payload.tar.gz -pass env:PAYLOAD_KEY
+          mkdir -p proj && tar -xzf payload.tar.gz -C proj
+          cd proj && python tools/short.py setup && pip install -q -r requirements.txt
+          ~/blender-5.0.1-linux-x64/blender --version | head -1
+      - name: Render slices (Blender Cycles CPU kit asli + compose 2D)
+        env:
+          SHORTS_HOME: ${{ runner.temp }}/2-5d-skill
+          BLENDER: /home/runner/blender-5.0.1-linux-x64/blender
+        run: |
+          cd proj
+          IFS=',' read -ra PARTS <<< "${{ matrix.slices }}"
+          for p in "${PARTS[@]}"; do
+            scene="${p%%:*}"; range="${p##*:}"; a="${range%%-*}"; b="${range##*-}"
+            echo "=== $scene $a-$b"
+            python render_slice.py "$scene" "$a" "$b"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comp-${{ matrix.job }}
+          path: proj/_final/comp
+          retention-days: 7
+  assemble:
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: System libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg > /dev/null
+      - name: Decrypt payload + engine
+        env:
+          SHORTS_HOME: ${{ runner.temp }}/2-5d-skill
+          PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -in payload.enc -out payload.tar.gz -pass env:PAYLOAD_KEY
+          mkdir -p proj && tar -xzf payload.tar.gz -C proj
+          cd proj && python tools/short.py setup && pip install -q -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: comp-*
+          path: proj/_final/comp
+          merge-multiple: true
+      - name: Sound + final encode (monta kit asli)
+        env:
+          SHORTS_HOME: ${{ runner.temp }}/2-5d-skill
+        run: |
+          cd proj
+          python assemble.py
+          ffprobe -v error -show_entries stream=width,height,r_frame_rate,nb_frames -show_entries format=duration -of default=noprint_wrappers=1 kambing-hafal-jalan-pulang-kit-asli.mp4
+          ffmpeg -hide_banner -nostats -i kambing-hafal-jalan-pulang-kit-asli.mp4 -af ebur128=peak=true -f null - 2>&1 | tail -14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final
+          path: proj/kambing-hafal-jalan-pulang-kit-asli.mp4
+          retention-days: 7
